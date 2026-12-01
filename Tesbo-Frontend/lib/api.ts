@@ -2756,6 +2756,21 @@ export async function addTestCasesToRun(
   return api(`/api/cycles/${cycleId}/testcases`, { method: "POST", body: { testcaseIds } });
 }
 
+/** The few fields the run picker renders — deliberately not the full TestCaseListItem. */
+export type RunPickerTestCase = Pick<
+  TestCaseListItem,
+  "id" | "externalId" | "title" | "priority" | "type" | "status" | "suiteId"
+>;
+
+/**
+ * Every Approved test case not already in this run — complete, unpaginated. Replaces loading the
+ * whole repository through listTestCases (capped at 500 per request, newest first) and filtering to
+ * Approved in the browser, which hid every approved case older than the newest 500.
+ */
+export async function listRunAvailableTestCases(cycleId: string): Promise<RunPickerTestCase[]> {
+  return api(`/api/cycles/${cycleId}/available-testcases`);
+}
+
 export async function removeTestCaseFromRun(cycleId: string, testcaseId: string): Promise<void> {
   await api(`/api/cycles/${cycleId}/testcases/${testcaseId}`, { method: "DELETE" });
 }

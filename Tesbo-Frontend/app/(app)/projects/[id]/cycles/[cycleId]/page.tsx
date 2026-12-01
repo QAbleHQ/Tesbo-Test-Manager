@@ -44,7 +44,7 @@ import {
   addTestCasesToRun,
   removeTestCaseFromRun,
   removeTestCasesFromRun,
-  listTestCases,
+  listRunAvailableTestCases,
   listSuites,
   listPlans,
   toggleTestRunShare,
@@ -52,13 +52,13 @@ import {
   removeBugLink,
   type TestRunDetail,
   type ExecutionItem,
-  type TestCaseListItem,
+  type RunPickerTestCase,
   type SuiteNode,
   type BugItem,
 } from "@/lib/api";
 import { computePassRate, computeExecutionProgress } from "@/lib/executionMetrics";
 import { formatDate } from "@/lib/date";
-import { Button, StatusChip, Input, PageLoader, Select, Textarea, Drawer, PriorityBadge, ConfirmModal, type Priority } from "@/components/ui";
+import { Button, StatusChip, Input, PageLoader, Select, Textarea, Drawer, PriorityBadge, ConfirmModal, ListPagination, useListPagination, type Priority } from "@/components/ui";
 import Modal from "@/components/ui/Modal";
 import ExecutionEvidencePanel from "@/components/ExecutionEvidencePanel";
 import { AutomationResultMeta, AutomationRunProvenance } from "@/components/AutomationResultMeta";
@@ -432,9 +432,14 @@ export default function TestRunDetailPage() {
 
   /* test case picker state */
   const [showPicker, setShowPicker] = useState(false);
-  const [allCases, setAllCases] = useState<TestCaseListItem[]>([]);
+  const [allCases, setAllCases] = useState<RunPickerTestCase[]>([]);
   const [suites, setSuites] = useState<SuiteNode[]>([]);
   const [casesLoading, setCasesLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const pickerLoadRef = useRef(0);
+  /* bumped on every open so the picker's page snaps back to 1 (filters reset too, which alone would
+     leave the resetKey unchanged when they were already empty). */
+  const [pickerSession, setPickerSession] = useState(0);
   const [selectedCases, setSelectedCases] = useState<Set<string>>(new Set());
   const [filterSearch, setFilterSearch] = useState("");
   const [filterPriority, setFilterPriority] = useState("");
@@ -549,23 +554,43 @@ export default function TestRunDetailPage() {
 
 
   /* ───── Load test cases for picker ───── */
+  /*
+   * Loads the COMPLETE candidate set — every Approved case not already in this run — from one
+   * dedicated endpoint, instead of paging the whole repository and filtering in the browser. The old
+   * `listTestCases({ limit: 1000 })` was silently clamped to 500 newest rows by the backend, so a
+   * project with 421 approved of 846 total showed only the ~75 approved among the newest 500, and
+   * after adding those the picker reported nothing left.
+   */
   async function openPicker() {
+    // A late response from an earlier open (or an earlier Retry) must not overwrite this one.
+    const requestId = ++pickerLoadRef.current;
+    setPickerSession((n) => n + 1);
     setShowPicker(true);
     setCasesLoading(true);
+    setLoadError(null);
+    setAllCases([]);
     setSelectedCases(new Set());
+    // Filters left over from the last open would hide cases with no hint why ("missing" cases).
+    setFilterSearch("");
+    setFilterPriority("");
+    setFilterType("");
+    setFilterSuiteId("");
     setAddError(null);
     addInFlightRef.current = false;
     try {
-      const [casesResult, suitesResult] = await Promise.all([
-        listTestCases(projectId, { limit: 1000 }),
+      const [cases, suitesResult] = await Promise.all([
+        listRunAvailableTestCases(cycleId),
         listSuites(projectId),
       ]);
-      setAllCases(casesResult.list);
+      if (requestId !== pickerLoadRef.current) return;
+      setAllCases(cases);
       setSuites(suitesResult);
-    } catch {
-      // ignore
+    } catch (err) {
+      if (requestId !== pickerLoadRef.current) return;
+      // Never show an empty list on failure: "No matching test cases" would read as "all added".
+      setLoadError(err instanceof Error && err.message ? err.message : "Failed to load test cases.");
     } finally {
-      setCasesLoading(false);
+      if (requestId === pickerLoadRef.current) setCasesLoading(false);
     }
   }
 
@@ -625,6 +650,20 @@ export default function TestRunDetailPage() {
   const selectableCases = filteredCases;
 
   /*
+   * The shared client-side paginator (same hook + footer as the Runs list) over the filtered, sorted
+   * set. The full candidate set is already in memory, so paging costs no request — it only bounds how
+   * many rows are in the DOM. Page snaps to 1 when a filter or the picker session changes, and the
+   * hook clamps it when the set shrinks (e.g. cases added to the run drop out of the list).
+   * Placed above the `loading` early return like every other hook here.
+   */
+  const pickerPagination = useListPagination(
+    filteredCases,
+    `${pickerSession}|${filterSearch}|${filterPriority}|${filterType}|${filterSuiteId}`
+  );
+  const pageSelected =
+    pickerPagination.pageItems.length > 0 && pickerPagination.pageItems.every((tc) => selectedCases.has(tc.id));
+
+  /*
    * Selections are cumulative across filter changes (a case picked under one Module filter stays
    * picked after switching to another), which the per-row checkbox already reflects correctly via
    * `selectedCases.has(tc.id)`. But the header "select all" checkbox and the summary line need a
@@ -645,6 +684,20 @@ export default function TestRunDetailPage() {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
+      return next;
+    });
+  }
+
+  /* Header checkbox: the rows on the current page only. Selecting every match is toggleAll below. */
+  function togglePage() {
+    if (adding || pickerPagination.pageItems.length === 0) return;
+    setSelectedCases((prev) => {
+      const allSelected = pickerPagination.pageItems.every((tc) => prev.has(tc.id));
+      const next = new Set(prev);
+      for (const tc of pickerPagination.pageItems) {
+        if (allSelected) next.delete(tc.id);
+        else next.add(tc.id);
+      }
       return next;
     });
   }
@@ -1737,11 +1790,18 @@ export default function TestRunDetailPage() {
         {/* Case list */}
         {casesLoading ? (
           <div className="text-center py-8 text-[var(--muted-soft)] text-sm">Loading test cases…</div>
+        ) : loadError ? (
+          <div className="text-center py-8 text-sm">
+            <p className="text-[var(--danger-foreground,#b91c1c)] mb-3">{loadError}</p>
+            <Button variant="secondary" onClick={openPicker}>Retry</Button>
+          </div>
         ) : filteredCases.length === 0 ? (
           <div className="text-center py-8 text-[var(--muted-soft)] text-sm">
             {allCases.length === 0
-              ? "No test cases in this project."
-              : "No matching test cases found (all may already be added)."}
+              ? executions.length > 0
+                ? "Every approved test case is already in this run (or none are approved yet)."
+                : "This project has no approved test cases yet."
+              : "No test cases match the current filters."}
           </div>
         ) : (
           <>
@@ -1752,10 +1812,11 @@ export default function TestRunDetailPage() {
                     <th className="px-3 py-2 w-8">
                       <input
                         type="checkbox"
-                        checked={selectedInView === selectableCases.length && selectableCases.length > 0}
-                        onChange={toggleAll}
+                        aria-label="Select all on this page"
+                        checked={pageSelected}
+                        onChange={togglePage}
                         className="rounded"
-                        disabled={selectableCases.length === 0 || adding}
+                        disabled={pickerPagination.pageItems.length === 0 || adding}
                       />
                     </th>
                     <th className="px-3 py-2 font-medium">ID</th>
@@ -1766,7 +1827,7 @@ export default function TestRunDetailPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-subtle)]">
-                  {filteredCases.map((tc) => {
+                  {pickerPagination.pageItems.map((tc) => {
                     return (
                       <tr
                         key={tc.id}
@@ -1804,6 +1865,16 @@ export default function TestRunDetailPage() {
                 </tbody>
               </table>
             </div>
+            <ListPagination
+              testId="picker-pagination"
+              noun="test cases"
+              page={pickerPagination.page}
+              pageSize={pickerPagination.pageSize}
+              totalPages={pickerPagination.totalPages}
+              totalItems={pickerPagination.totalItems}
+              onPageChange={pickerPagination.setPage}
+              onPageSizeChange={pickerPagination.setPageSize}
+            />
             <div className="flex items-center justify-between mt-4">
               <p className="text-sm text-[var(--muted)]">
                 {selectedInView} of {selectableCases.length} selected
@@ -1811,6 +1882,21 @@ export default function TestRunDetailPage() {
                   <span className="text-[var(--muted-soft)] ml-1">
                     ({selectedCases.size - selectedInView} more selected outside this filter)
                   </span>
+                )}
+                {/* The header checkbox only covers this page, so selecting every match (the whole
+                    point of paging a big set) needs its own control. */}
+                {pickerPagination.totalPages > 1 && (
+                  <button
+                    type="button"
+                    data-testid="picker-select-all-matching"
+                    onClick={toggleAll}
+                    disabled={adding}
+                    className="ml-2 text-xs font-medium text-[var(--accent-light)] hover:underline disabled:opacity-50"
+                  >
+                    {selectedInView === selectableCases.length
+                      ? `Deselect all ${selectableCases.length}`
+                      : `Select all ${selectableCases.length}`}
+                  </button>
                 )}
               </p>
               <div className="flex gap-2">

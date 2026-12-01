@@ -1483,3 +1483,245 @@ test.describe("Test Runs — start and due dates", () => {
     await expect.poll(async () => (await runByName(projectId, name)).startDate).toBe(d.tomorrow);
   });
 });
+
+/*
+ * Regression for the picker showing only ~75 of 421 approved cases (see api/cycles.spec.ts
+ * "run picker: available test cases"): an Approved case OLDER than the newest 500 cases must still
+ * be listed, and a failed load must say so with a Retry instead of "no matching test cases".
+ */
+test.describe("Add Test Cases picker — completeness", () => {
+  test("lists an Approved case that is older than the newest 500 cases, and none of the Drafts", { tag: '@tesbo.testId("TES-TC-3031")' }, async ({ page }) => {
+    test.setTimeout(240_000);
+    const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+    const stamp = `${Date.now()}${Math.floor(Math.random() * 1000)}`;
+    let cycleId = "";
+    const testcaseIds: string[] = [];
+    try {
+      const oldApproved = `E2E Picker Old Approved ${stamp}`;
+      const old = await (
+        await api.post(`/api/projects/${ctx.projectId}/testcases/bulk-create`, { data: { testcases: [{ title: oldApproved, status: "Approved" }] } })
+      ).json();
+      testcaseIds.push(...old.created.map((c: { id: string }) => c.id));
+      // 520 newer Drafts push the approved case out of the newest-500 window the old picker read.
+      for (let batch = 0; batch < 2; batch++) {
+        const drafts = await (
+          await api.post(`/api/projects/${ctx.projectId}/testcases/bulk-create`, {
+            data: { testcases: Array.from({ length: 260 }, (_, i) => ({ title: `E2E Picker Draft ${stamp}-${batch}-${i}`, status: "Draft" })) },
+          })
+        ).json();
+        testcaseIds.push(...drafts.created.map((c: { id: string }) => c.id));
+      }
+      const cycle = await (await api.post(`/api/projects/${ctx.projectId}/cycles`, { data: { name: `E2E Picker Complete ${stamp}` } })).json();
+      cycleId = cycle.id;
+
+      await page.goto(`/projects/${ctx.projectId}/cycles/${cycleId}`);
+      await page.getByRole("button", { name: "Add Test Cases" }).click();
+      await expect(page.getByText("Add Test Cases to Run")).toBeVisible();
+
+      await page.getByPlaceholder("Search by title or ID…").fill(oldApproved);
+      await expect(page.getByText(oldApproved, { exact: true })).toBeVisible();
+      await page.getByPlaceholder("Search by title or ID…").fill(`E2E Picker Draft ${stamp}`);
+      await expect(page.getByText("No test cases match the current filters.")).toBeVisible();
+    } finally {
+      if (cycleId) await api.delete(`/api/cycles/${cycleId}`, { failOnStatusCode: false });
+      if (testcaseIds.length > 0) {
+        await api.post(`/api/projects/${ctx.projectId}/testcases/bulk-delete`, { data: { testcaseIds }, failOnStatusCode: false });
+      }
+      await api.dispose();
+    }
+  });
+
+  test("a failed load shows the error and a working Retry, not an empty 'all added' list", async ({ page }) => {
+    const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+    const stamp = `${Date.now()}${Math.floor(Math.random() * 1000)}`;
+    let cycleId = "";
+    let testcaseIds: string[] = [];
+    try {
+      const title = `E2E Picker Retry ${stamp}`;
+      const created = await (
+        await api.post(`/api/projects/${ctx.projectId}/testcases/bulk-create`, { data: { testcases: [{ title, status: "Approved" }] } })
+      ).json();
+      testcaseIds = created.created.map((c: { id: string }) => c.id);
+      const cycle = await (await api.post(`/api/projects/${ctx.projectId}/cycles`, { data: { name: `E2E Picker Retry ${stamp}` } })).json();
+      cycleId = cycle.id;
+
+      // Fail the first candidates request only; Retry must reach the real API.
+      let failures = 1;
+      await page.route(`**/api/cycles/${cycleId}/available-testcases`, (route) => {
+        if (failures-- > 0) return route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "boom" }) });
+        return route.continue();
+      });
+
+      await page.goto(`/projects/${ctx.projectId}/cycles/${cycleId}`);
+      await page.getByRole("button", { name: "Add Test Cases" }).click();
+      await expect(page.getByText("boom")).toBeVisible();
+      await expect(page.getByText("No test cases match the current filters.")).toHaveCount(0);
+
+      await page.getByRole("button", { name: "Retry" }).click();
+      await page.getByPlaceholder("Search by title or ID…").fill(title);
+      await expect(page.getByText(title, { exact: true })).toBeVisible();
+    } finally {
+      if (cycleId) await api.delete(`/api/cycles/${cycleId}`, { failOnStatusCode: false });
+      if (testcaseIds.length > 0) {
+        await api.post(`/api/projects/${ctx.projectId}/testcases/bulk-delete`, { data: { testcaseIds }, failOnStatusCode: false });
+      }
+      await api.dispose();
+    }
+  });
+});
+
+/*
+ * The picker pages its (complete, in-memory) candidate set with the same useListPagination /
+ * ListPagination the Runs list uses. Selection must survive paging, and the header checkbox is
+ * per-page while "Select all N" covers every match.
+ */
+test.describe("Add Test Cases picker — pagination", () => {
+  const TOTAL = 60;
+
+  async function seed(api: APIRequestContext, prefix: string): Promise<string[]> {
+    const created = await (
+      await api.post(`/api/projects/${ctx.projectId}/testcases/bulk-create`, {
+        data: { testcases: Array.from({ length: TOTAL }, (_, i) => ({ title: `${prefix} ${String(i).padStart(3, "0")}`, status: "Approved" })) },
+      })
+    ).json();
+    return created.created.map((c: { id: string }) => c.id);
+  }
+
+  async function openFiltered(page: Page, cycleId: string, prefix: string) {
+    await page.goto(`/projects/${ctx.projectId}/cycles/${cycleId}`);
+    await page.getByRole("button", { name: "Add Test Cases" }).click();
+    await expect(page.getByText("Add Test Cases to Run")).toBeVisible();
+    await page.getByPlaceholder("Search by title or ID…").fill(prefix);
+    await expect(page.getByTestId("picker-pagination-range")).toContainText(`of ${TOTAL} test cases`);
+  }
+
+  test("pages 25 at a time, honours page size, and resets to page 1 when the filter changes", { tag: '@tesbo.testId("TES-TC-3032")' }, async ({ page }) => {
+    test.setTimeout(120_000);
+    const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+    const stamp = `${Date.now()}${Math.floor(Math.random() * 1000)}`;
+    const prefix = `E2E PickerPage ${stamp}`;
+    let cycleId = "";
+    let testcaseIds: string[] = [];
+    try {
+      testcaseIds = await seed(api, prefix);
+      cycleId = (await (await api.post(`/api/projects/${ctx.projectId}/cycles`, { data: { name: `E2E Picker Paging ${stamp}` } })).json()).id;
+      await openFiltered(page, cycleId, prefix);
+
+      const range = page.getByTestId("picker-pagination-range");
+      await expect(page.locator("tbody tr")).toHaveCount(25);
+      await expect(range).toContainText("1–25");
+      await expect(page.getByTestId("picker-pagination-prev")).toBeDisabled();
+      await expect(page.getByText(`${prefix} 000`, { exact: true })).toBeVisible();
+
+      await page.getByTestId("picker-pagination-next").click();
+      await expect(range).toContainText("26–50");
+      await expect(page.getByText(`${prefix} 025`, { exact: true })).toBeVisible();
+      await expect(page.getByText(`${prefix} 000`, { exact: true })).toHaveCount(0);
+
+      // Last page holds the remainder (60 = 25 + 25 + 10) and Next is disabled there.
+      await page.getByTestId("picker-pagination-next").click();
+      await expect(range).toContainText("51–60");
+      await expect(page.locator("tbody tr")).toHaveCount(10);
+      await expect(page.getByTestId("picker-pagination-next")).toBeDisabled();
+
+      // A bigger page size snaps back to page 1.
+      await page.getByTestId("picker-pagination-size").selectOption("50");
+      await expect(range).toContainText("1–50");
+      await expect(page.locator("tbody tr")).toHaveCount(50);
+
+      // Narrowing the filter while on a later page lands on page 1 of the smaller set, not an empty page.
+      await page.getByTestId("picker-pagination-size").selectOption("25");
+      await page.getByTestId("picker-pagination-next").click();
+      await page.getByPlaceholder("Search by title or ID…").fill(`${prefix} 00`);
+      await expect(range).toContainText("1–10 of 10");
+      await expect(page.locator("tbody tr")).toHaveCount(10);
+    } finally {
+      if (cycleId) await api.delete(`/api/cycles/${cycleId}`, { failOnStatusCode: false });
+      if (testcaseIds.length > 0) {
+        await api.post(`/api/projects/${ctx.projectId}/testcases/bulk-delete`, { data: { testcaseIds }, failOnStatusCode: false });
+      }
+      await api.dispose();
+    }
+  });
+
+  test("selection survives paging; the header box is per-page and Select all covers every match; all 60 land in the run", { tag: '@tesbo.testId("TES-TC-3033")' }, async ({ page }) => {
+    test.setTimeout(120_000);
+    const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+    const stamp = `${Date.now()}${Math.floor(Math.random() * 1000)}`;
+    const prefix = `E2E PickerSel ${stamp}`;
+    let cycleId = "";
+    let testcaseIds: string[] = [];
+    try {
+      testcaseIds = await seed(api, prefix);
+      cycleId = (await (await api.post(`/api/projects/${ctx.projectId}/cycles`, { data: { name: `E2E Picker Select ${stamp}` } })).json()).id;
+      await openFiltered(page, cycleId, prefix);
+
+      // Header checkbox = this page only (25), and it persists after moving on.
+      await page.getByLabel("Select all on this page").check();
+      await expect(page.getByRole("button", { name: "Add 25 Cases" })).toBeVisible();
+      await page.getByTestId("picker-pagination-next").click();
+      await expect(page.getByLabel("Select all on this page")).not.toBeChecked();
+      await expect(page.getByRole("button", { name: "Add 25 Cases" })).toBeVisible();
+      await page.getByTestId("picker-pagination-prev").click();
+      await expect(page.getByLabel("Select all on this page")).toBeChecked();
+
+      // Select all matching crosses pages; toggling again clears them.
+      await page.getByTestId("picker-select-all-matching").click();
+      await expect(page.getByRole("button", { name: `Add ${TOTAL} Cases` })).toBeVisible();
+      await page.getByTestId("picker-select-all-matching").click();
+      await expect(page.getByRole("button", { name: "Add 0 Cases" })).toBeVisible();
+
+      await page.getByTestId("picker-select-all-matching").click();
+      await page.getByRole("button", { name: `Add ${TOTAL} Cases` }).click();
+      await expect(page.getByText("Add Test Cases to Run")).toBeHidden();
+
+      // Persisted: every one of the 60 is now an execution, and none is offered again.
+      const executions = await (await api.get(`/api/cycles/${cycleId}/executions`)).json();
+      expect(executions).toHaveLength(TOTAL);
+      await page.getByRole("button", { name: "Add Test Cases" }).click();
+      await page.getByPlaceholder("Search by title or ID…").fill(prefix);
+      await expect(page.getByText("Every approved test case is already in this run", { exact: false }).or(page.getByText("No test cases match the current filters."))).toBeVisible();
+      await expect(page.getByTestId("picker-pagination")).toHaveCount(0);
+    } finally {
+      if (cycleId) await api.delete(`/api/cycles/${cycleId}`, { failOnStatusCode: false });
+      if (testcaseIds.length > 0) {
+        await api.post(`/api/projects/${ctx.projectId}/testcases/bulk-delete`, { data: { testcaseIds }, failOnStatusCode: false });
+      }
+      await api.dispose();
+    }
+  });
+
+  test("a single page of results shows no Next/Previous trouble, and an empty result hides the footer", async ({ page }) => {
+    const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+    const stamp = `${Date.now()}${Math.floor(Math.random() * 1000)}`;
+    let cycleId = "";
+    let testcaseIds: string[] = [];
+    try {
+      const title = `E2E PickerSingle ${stamp}`;
+      const created = await (
+        await api.post(`/api/projects/${ctx.projectId}/testcases/bulk-create`, { data: { testcases: [{ title, status: "Approved" }] } })
+      ).json();
+      testcaseIds = created.created.map((c: { id: string }) => c.id);
+      cycleId = (await (await api.post(`/api/projects/${ctx.projectId}/cycles`, { data: { name: `E2E Picker Single ${stamp}` } })).json()).id;
+
+      await page.goto(`/projects/${ctx.projectId}/cycles/${cycleId}`);
+      await page.getByRole("button", { name: "Add Test Cases" }).click();
+      await page.getByPlaceholder("Search by title or ID…").fill(title);
+      await expect(page.getByTestId("picker-pagination-range")).toContainText("1–1 of 1 test cases");
+      await expect(page.getByTestId("picker-pagination-next")).toBeDisabled();
+      await expect(page.getByTestId("picker-pagination-prev")).toBeDisabled();
+      // Only one page: the cross-page "Select all" control is not offered.
+      await expect(page.getByTestId("picker-select-all-matching")).toHaveCount(0);
+
+      await page.getByPlaceholder("Search by title or ID…").fill(`${title} no-such-case`);
+      await expect(page.getByText("No test cases match the current filters.")).toBeVisible();
+      await expect(page.getByTestId("picker-pagination")).toHaveCount(0);
+    } finally {
+      if (cycleId) await api.delete(`/api/cycles/${cycleId}`, { failOnStatusCode: false });
+      if (testcaseIds.length > 0) {
+        await api.post(`/api/projects/${ctx.projectId}/testcases/bulk-delete`, { data: { testcaseIds }, failOnStatusCode: false });
+      }
+      await api.dispose();
+    }
+  });
+});

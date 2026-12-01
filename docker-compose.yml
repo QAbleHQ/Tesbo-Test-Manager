@@ -31,6 +31,8 @@ services:
     build:
       context: ./Tesbo-Backend-Nest
     restart: "no"
+    # Local router DNS returns only AAAA for Neon; containers have no IPv6.
+    dns: [8.8.8.8, 1.1.1.1]
     environment:
       DATABASE_URL: ${DATABASE_URL}
       DATABASE_USER: ${DATABASE_USER}
@@ -41,6 +43,7 @@ services:
     build:
       context: ./Tesbo-Backend-Nest
     restart: unless-stopped
+    dns: [8.8.8.8, 1.1.1.1]
     depends_on:
       redis:
         condition: service_healthy
