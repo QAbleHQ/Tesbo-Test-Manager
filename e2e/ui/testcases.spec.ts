@@ -1207,6 +1207,10 @@ test.describe("suite description and preconditions in the repository", () => {
 
       await page.getByRole("button", { name: suiteName, exact: true }).click();
       const details = page.getByTestId("suite-details");
+      // Both sections are collapsed by default: the text only appears once each dropdown is opened.
+      await expect(details).not.toContainText("Login and session flows");
+      await page.getByTestId("suite-description-toggle").click();
+      await page.getByTestId("suite-preconditions-toggle").click();
       await expect(details).toContainText("Login and session flows");
       await expect(details).toContainText("Second line");
       await expect(details).toContainText("An agency account exists");
@@ -1272,10 +1276,45 @@ test.describe("suite description and preconditions in the repository", () => {
 
       await page.getByRole("button", { name: new RegExp(childName) }).first().click();
       const details = page.getByTestId("suite-details");
+      await page.getByTestId("suite-description-toggle").click();
       await expect(details).toContainText("Edited description");
       await expect(details).not.toContainText("Preconditions");
     } finally {
       if (parentId) await api.delete(`/api/suites/${parentId}`, { failOnStatusCode: false });
+      await api.dispose();
+    }
+  });
+
+  test("a very long suite description scrolls inside its own box and the test case list stays reachable", async ({ page }) => {
+    const suiteName = `UI Suite Long Text ${Date.now()}`;
+    const api = await pwRequest.newContext({ baseURL: env.apiBaseUrl, storageState: STATE_PATH });
+    let suiteId = "";
+    try {
+      const longText = Array.from({ length: 60 }, (_, i) => `Line ${i} Lorem ipsum dolor sit amet, consectetur adipiscing elit.`).join("\n");
+      suiteId = (await (await api.post(`/api/projects/${ctx.projectId}/suites`, { data: { name: suiteName, description: longText } })).json()).id;
+      await page.goto(`/projects/${ctx.projectId}/testcases`);
+      await page.getByRole("button", { name: suiteName, exact: true }).click();
+      const details = page.getByTestId("suite-details");
+      await expect(details).toBeVisible();
+      // Regression: the block used to grow unbounded and push the case list off-screen with no way to scroll to it.
+      const box = await details.boundingBox();
+      const viewport = page.viewportSize();
+      expect(box!.height).toBeLessThan(viewport!.height * 0.5);
+      // Collapsed by default: the long text is not rendered until the dropdown is opened.
+      const body = page.getByTestId("suite-description-body");
+      const toggle = page.getByTestId("suite-description-toggle");
+      await expect(toggle).toHaveAttribute("aria-expanded", "false");
+      await expect(body).toHaveCount(0);
+      await toggle.click();
+      await expect(body).toBeVisible();
+      await expect(toggle).toHaveAttribute("aria-expanded", "true");
+      const m = await body.evaluate((el) => ({ scroll: el.scrollHeight, client: el.clientHeight }));
+      expect(m.scroll, "long text must scroll inside the box").toBeGreaterThan(m.client);
+      expect((await details.boundingBox())!.height).toBeLessThan(page.viewportSize()!.height * 0.5);
+      await toggle.click();
+      await expect(body).toHaveCount(0);
+    } finally {
+      if (suiteId) await api.delete(`/api/suites/${suiteId}`, { failOnStatusCode: false });
       await api.dispose();
     }
   });

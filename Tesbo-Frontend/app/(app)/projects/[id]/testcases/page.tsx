@@ -444,6 +444,8 @@ export default function TestCasesPage() {
   const [renameSuiteId, setRenameSuiteId] = useState<string | null>(null);
   const [renameSuiteInputValue, setRenameSuiteInputValue] = useState("");
   const [renameSuiteDescription, setRenameSuiteDescription] = useState("");
+  // Collapsed state of the suite description / preconditions dropdowns above the case table.
+  const [suiteTextCollapsed, setSuiteTextCollapsed] = useState({ description: true, preconditions: true });
   const [renameSuitePreconditions, setRenameSuitePreconditions] = useState("");
   const [isRenamingSuite, setIsRenamingSuite] = useState(false);
   const [renameSuiteError, setRenameSuiteError] = useState("");
@@ -2211,20 +2213,37 @@ export default function TestCasesPage() {
                 {selectedSuite && (selectedSuite.description || selectedSuite.preconditions) && (
                   <div
                     data-testid="suite-details"
-                    className="mx-4 mt-3 shrink-0 space-y-2.5 rounded-lg border border-[var(--border)] bg-[var(--surface-secondary)] px-4 py-3 text-[12.5px]"
+                    className="shrink-0 space-y-2 border-b border-[var(--border)] bg-[var(--surface-secondary)] px-4 py-2.5 text-[12.5px]"
                   >
-                    {selectedSuite.description && (
-                      <div>
-                        <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--muted-soft)]">Description</div>
-                        <p className="mt-0.5 whitespace-pre-wrap break-words text-[var(--foreground)]">{selectedSuite.description}</p>
-                      </div>
-                    )}
-                    {selectedSuite.preconditions && (
-                      <div>
-                        <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--muted-soft)]">Preconditions</div>
-                        <p className="mt-0.5 whitespace-pre-wrap break-words text-[var(--foreground)]">{selectedSuite.preconditions}</p>
-                      </div>
-                    )}
+                    {(["description", "preconditions"] as const).map((key) => {
+                      const text = selectedSuite[key];
+                      if (!text) return null;
+                      const collapsed = suiteTextCollapsed[key];
+                      const label = key === "description" ? "Description" : "Preconditions";
+                      return (
+                        <div key={key}>
+                          <button
+                            type="button"
+                            data-testid={`suite-${key}-toggle`}
+                            aria-expanded={!collapsed}
+                            onClick={() => setSuiteTextCollapsed((s) => ({ ...s, [key]: !s[key] }))}
+                            className="flex items-center gap-1 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--muted-soft)] hover:text-[var(--foreground)]"
+                          >
+                            {collapsed ? <IconChevronRight size={12} stroke={1.75} /> : <IconChevronDown size={12} stroke={1.75} />}
+                            {label}
+                          </button>
+                          {/* Each section scrolls on its own so a long text can never push the case table off-screen. */}
+                          {!collapsed && (
+                            <p
+                              data-testid={`suite-${key}-body`}
+                              className="mt-0.5 max-h-[25vh] overflow-y-auto whitespace-pre-wrap break-words text-[var(--foreground)]"
+                            >
+                              {text}
+                            </p>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
 
