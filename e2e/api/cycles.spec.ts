@@ -1801,3 +1801,156 @@ test.describe("run start / due dates", () => {
     }
   });
 });
+
+/*
+ * "Add Test Cases to Run" picker — GET /api/cycles/:id/available-testcases.
+ *
+ * Regression: the picker used to read the repository through listTestCases({ limit: 1000 }), which
+ * the backend clamps to 500 newest-first rows, then filtered to Approved in the browser. A project
+ * whose approved cases were older than the newest 500 (421 approved of 846 in the report) showed
+ * only the approved ones inside that window (75) and, once those were added, nothing at all.
+ *
+ * Each test builds its own project: the >500-row shape cannot live in the shared one without
+ * skewing every other spec's counts, and the project delete in `finally` removes the fixtures.
+ */
+test.describe("run picker: available test cases", () => {
+  type Row = { id: string; externalId: string; title: string; priority: string; type: string; status: string; suiteId: string | null };
+
+  async function mkProject(request: APIRequestContext): Promise<string> {
+    // Short name: the derived key keeps only the first 16 alphanumerics (see projects.spec.ts).
+    const res = await request.post("/api/projects", { data: { name: `E2E ${Date.now()}` } });
+    expect(res.ok()).toBeTruthy();
+    return (await res.json()).id;
+  }
+
+  async function bulk(request: APIRequestContext, projectId: string, count: number, status: string, tag: string): Promise<string[]> {
+    const ids: string[] = [];
+    // bulk-create caps a batch at 500.
+    for (let from = 0; from < count; from += 500) {
+      const n = Math.min(500, count - from);
+      const res = await request.post(`/api/projects/${projectId}/testcases/bulk-create`, {
+        data: { testcases: Array.from({ length: n }, (_, i) => ({ title: `${tag} ${status} ${from + i}`, status })) },
+      });
+      expect(res.ok()).toBeTruthy();
+      ids.push(...(await res.json()).created.map((c: { id: string }) => c.id));
+    }
+    return ids;
+  }
+
+  async function mkCycle(request: APIRequestContext, projectId: string, label: string): Promise<{ id: string }> {
+    return (await request.post(`/api/projects/${projectId}/cycles`, { data: { name: `E2E Picker ${label} ${Date.now()}` } })).json();
+  }
+
+  async function available(request: APIRequestContext, cycleId: string): Promise<Row[]> {
+    const res = await request.get(`/api/cycles/${cycleId}/available-testcases`);
+    expect(res.ok()).toBeTruthy();
+    return res.json();
+  }
+
+  test("returns EVERY approved case when they are older than the newest 500 cases, and empties out as they are added", async ({ request }) => {
+    test.setTimeout(240_000);
+    const projectId = await mkProject(request);
+    try {
+      // Approved cases first (oldest), then 520 newer Drafts: the newest-500 window the old picker
+      // read contains zero approved cases.
+      const approved = await bulk(request, projectId, 130, "Approved", "old");
+      await bulk(request, projectId, 520, "Draft", "new");
+      const cycle = await mkCycle(request, projectId, "Scale");
+
+      const rows = await available(request, cycle.id);
+      expect(rows).toHaveLength(approved.length);
+      expect(new Set(rows.map((r) => r.id))).toEqual(new Set(approved));
+      expect(rows.every((r) => r.status === "Approved")).toBeTruthy();
+      // Same number the repository's APPROVED tile reports for this project.
+      const repo = await request.get(`/api/projects/${projectId}/testcases`, { params: { status: "Approved", limit: 1 } });
+      expect(Number(repo.headers()["x-total-count"])).toBe(approved.length);
+
+      // Add the first 75 (the old picker's whole world), then the rest must still be offered.
+      const addRes = await request.post(`/api/cycles/${cycle.id}/testcases`, { data: { testcaseIds: approved.slice(0, 75) } });
+      expect(await addRes.json()).toMatchObject({ added: 75, skipped: 0 });
+      const rest = await available(request, cycle.id);
+      expect(new Set(rest.map((r) => r.id))).toEqual(new Set(approved.slice(75)));
+
+      await request.post(`/api/cycles/${cycle.id}/testcases`, { data: { testcaseIds: approved.slice(75) } });
+      expect(await available(request, cycle.id)).toEqual([]);
+    } finally {
+      await request.delete(`/api/projects/${projectId}`, { failOnStatusCode: false });
+    }
+  });
+
+  test("offers only Approved: Draft, In Review, Archived and soft-deleted cases never appear", async ({ request }) => {
+    const projectId = await mkProject(request);
+    try {
+      const approved = await bulk(request, projectId, 3, "Approved", "elig");
+      await bulk(request, projectId, 2, "Draft", "inel");
+      await bulk(request, projectId, 2, "In Review", "inel");
+      const [toArchive] = await bulk(request, projectId, 1, "Approved", "arch");
+      const [toDelete] = await bulk(request, projectId, 1, "Approved", "del");
+      const archiveRes = await request.put(`/api/projects/${projectId}/testcases/${toArchive}`, { data: { status: "Archived" } });
+      expect(archiveRes.ok()).toBeTruthy();
+      await request.delete(`/api/projects/${projectId}/testcases/${toDelete}`);
+      const cycle = await mkCycle(request, projectId, "Status");
+
+      expect(new Set((await available(request, cycle.id)).map((r) => r.id))).toEqual(new Set(approved));
+    } finally {
+      await request.delete(`/api/projects/${projectId}`, { failOnStatusCode: false });
+    }
+  });
+
+  test("a project with no approved cases returns an empty list (not an error)", async ({ request }) => {
+    const projectId = await mkProject(request);
+    try {
+      const cycle = await mkCycle(request, projectId, "Empty");
+      expect(await available(request, cycle.id)).toEqual([]);
+      await bulk(request, projectId, 2, "Draft", "only");
+      expect(await available(request, cycle.id)).toEqual([]);
+    } finally {
+      await request.delete(`/api/projects/${projectId}`, { failOnStatusCode: false });
+    }
+  });
+
+  test("a case removed from the run becomes available again; one still in the run does not", async ({ request }) => {
+    const projectId = await mkProject(request);
+    try {
+      const [a, b] = await bulk(request, projectId, 2, "Approved", "readd");
+      const cycle = await mkCycle(request, projectId, "Readd");
+      await request.post(`/api/cycles/${cycle.id}/testcases`, { data: { testcaseIds: [a, b] } });
+      expect(await available(request, cycle.id)).toEqual([]);
+      // cycle_items soft-deletes (deleted_at) and the unique index is partial — the anti-join must
+      // ignore the soft-deleted row, or the removed case stays hidden forever.
+      await request.delete(`/api/cycles/${cycle.id}/testcases/${a}`);
+      expect((await available(request, cycle.id)).map((r) => r.id)).toEqual([a]);
+    } finally {
+      await request.delete(`/api/projects/${projectId}`, { failOnStatusCode: false });
+    }
+  });
+
+  test("the list is scoped to the run's own project and never leaks another project's approved cases", async ({ request }) => {
+    const p1 = await mkProject(request);
+    const p2 = await mkProject(request);
+    try {
+      const [mine] = await bulk(request, p1, 1, "Approved", "mine");
+      await bulk(request, p2, 2, "Approved", "other");
+      const cycle = await mkCycle(request, p1, "Scope");
+      expect((await available(request, cycle.id)).map((r) => r.id)).toEqual([mine]);
+    } finally {
+      await request.delete(`/api/projects/${p1}`, { failOnStatusCode: false });
+      await request.delete(`/api/projects/${p2}`, { failOnStatusCode: false });
+    }
+  });
+
+  test("refuses an anonymous caller, and 404s a malformed, unknown or soft-deleted run", async ({ request }) => {
+    const cycle = await mkCycle(request, ctx.projectId, "Gate");
+    try {
+      const anon = await request.get(`/api/cycles/${cycle.id}/available-testcases`, { headers: { Cookie: "" }, failOnStatusCode: false });
+      expect([401, 403]).toContain(anon.status());
+      for (const id of ["not-a-uuid", "00000000-0000-0000-0000-000000000000"]) {
+        expect((await request.get(`/api/cycles/${id}/available-testcases`, { failOnStatusCode: false })).status()).toBe(404);
+      }
+      await request.delete(`/api/cycles/${cycle.id}`);
+      expect((await request.get(`/api/cycles/${cycle.id}/available-testcases`, { failOnStatusCode: false })).status()).toBe(404);
+    } finally {
+      await request.delete(`/api/cycles/${cycle.id}`, { failOnStatusCode: false });
+    }
+  });
+});

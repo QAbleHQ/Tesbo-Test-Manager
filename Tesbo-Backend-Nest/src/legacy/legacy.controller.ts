@@ -670,6 +670,12 @@ export class LegacyController {
     return this.legacy.deleteCycle(cycleId, req.userId);
   }
 
+  // Picker candidates: every Approved case not yet in this run, unpaginated (see the service method).
+  @Get("/api/cycles/:cycleId/available-testcases")
+  listCycleAvailableCases(@Req() req: AuthenticatedRequest, @Param("cycleId") cycleId: string) {
+    return this.legacy.listCycleAvailableTestCases(cycleId, req.userId);
+  }
+
   @Post("/api/cycles/:cycleId/testcases")
   addCycleCases(@Req() req: AuthenticatedRequest, @Param("cycleId") cycleId: string, @Body() body: Record<string, any>) {
     return this.legacy.addCycleTestCases(cycleId, req.userId, body);

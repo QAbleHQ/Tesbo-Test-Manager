@@ -6988,6 +6988,43 @@ export class LegacyService implements OnModuleInit {
   }
 
   /**
+   * Every Approved, non-deleted test case of the run's project that is NOT already an active item
+   * of this run — the full candidate set for the "Add Test Cases to Run" picker, unpaginated.
+   *
+   * The picker used to call listTestCases({ limit: 1000 }) and filter to Approved in the browser.
+   * listTestCases clamps limit to 500 and orders newest-first, so a project with 846 cases only ever
+   * showed the Approved ones among the newest 500 (75 of 421), and once those were added the picker
+   * claimed nothing was left.
+   *
+   * No LIMIT on purpose: the candidate set is the answer, not a page of it. What keeps it cheap is
+   * the shape of the statement rather than a cap:
+   *  - six narrow columns, no custom_field_values / custom_tags subselects (listTestCasesUncached
+   *    runs two correlated subqueries per row — the dominant cost of that endpoint);
+   *  - the status predicate rides idx_testcases_status (project_id, status);
+   *  - "already in this run" is an anti-join on idx_cycle_items_active / the (cycle_id, testcase_id)
+   *    partial unique index, evaluated server-side so already-added rows are never shipped;
+   *  - one round trip, no COUNT(*) OVER (), no ORDER BY (the picker sorts by ID client-side).
+   * `status = 'Approved'` is the same exact match the repository's APPROVED tile and status filter
+   * use, so this list and that count always agree. Archived rows can never match it.
+   */
+  async listCycleAvailableTestCases(cycleId: string, userId: string | null | undefined) {
+    const projectId = await this.requireCycleAccess(userId, cycleId);
+    const res = await this.db.query(
+      `SELECT t.id, t.external_id, t.title, t.priority, t.type, t.status, t.suite_id
+         FROM testcases t
+        WHERE t.project_id = $1
+          AND t.deleted_at IS NULL
+          AND t.status = 'Approved'
+          AND NOT EXISTS (
+            SELECT 1 FROM cycle_items ci
+             WHERE ci.cycle_id = $2 AND ci.testcase_id = t.id AND ci.deleted_at IS NULL
+          )`,
+      [projectId, cycleId]
+    );
+    return res.rows.map((row) => toCamel(row));
+  }
+
+  /**
    * Soft-deletes a single cycle_item and its execution, in one transaction.
    *
    * Used to be `DELETE FROM cycle_items WHERE cycle_id = $1 AND testcase_id = $2`, which cascaded

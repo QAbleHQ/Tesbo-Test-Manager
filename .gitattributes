@@ -1,0 +1,2 @@
+# migrator checksums file bytes; CRLF checkout (Windows autocrlf) breaks them
+*.sql text eol=lf
